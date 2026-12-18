@@ -1,0 +1,182 @@
+--- upstream/main.py	2026-12-18 19:19:31.492887602 +0100
++++ main.py	2026-12-15 21:24:09.904833639 +0100
+@@ -185,7 +185,7 @@
+         fprs_s = np.concatenate([fprs_s, [fpr_limit]])
+         pros_s = np.concatenate([pros_s, [pros_s[-1]]])
+ 
+-    aupro = np.trapz(pros_s, fprs_s) / fpr_limit
++    aupro = np.trapezoid(pros_s, fprs_s) / fpr_limit
+     return float(aupro)
+ 
+ 
+@@ -275,6 +275,10 @@
+     all_results = []
+     for category in categories:
+         logging.info(f"--- Processing Category: {category} ---")
++        if args.pca_dim_map:
++            import json
++            args.pca_dim = json.load(open(args.pca_dim_map))[category][args.seed]
++            logging.info(f"Rank-matched run: pca_dim={args.pca_dim} for {category}, seed {args.seed}")
+ 
+         if args.k_shot is not None and args.aug_count > 0 and args.aug_list:
+             aug_transform = get_augmentation_transform(args.aug_list, args.image_res)
+@@ -331,6 +335,9 @@
+                         f"  K-Shot image {i + 1}/{args.k_shot}: {Path(path).name}"
+                     )
+ 
++        if args.eval_categories and category not in args.eval_categories:
++            logging.info(f"Skipping {category}: only its k-shot draw is made, to keep the RNG in sync")
++            continue
+         # 1. Fit PCA Model
+         if args.patch_size:
+             if args.bg_mask_method == "pca_normality":
+@@ -584,6 +591,17 @@
+             )
+             pca_params = pca_model.fit(all_train_tokens)
+         else:
++            if args.score_method == "nn":
++                # Experiment B: record the batches of the LAST pass (PCA pass 2) as the memory bank
++                _nn_store = {}
++                _nn_inner = feature_generator
++
++                def feature_generator():
++                    _nn_store["last"] = []
++                    for _b in _nn_inner():
++                        _nn_store["last"].append(_b)
++                        yield _b
++
+             pca_model = PCAModel(k=args.pca_dim, ev=args.pca_ev, whiten=args.whiten)
+             pca_params = pca_model.fit(
+                 feature_generator,
+@@ -591,6 +609,11 @@
+                 total_tokens,
+                 num_batches,
+             )
++            if args.score_method == "nn":
++                _bank = torch.as_tensor(np.concatenate(_nn_store["last"], axis=0), dtype=torch.float32, device=DEVICE)
++                pca_params["nn_bank"] = torch.nn.functional.normalize(_bank, dim=1)
++                del _bank, _nn_store
++                logging.info(f"NN memory bank: {pca_params['nn_bank'].shape[0]} patches")
+ 
+         # 2. Determine PR-optimal F1 thresholds (if validation set exists)
+         if val_paths:
+@@ -924,6 +947,7 @@
+         logging.info(f"Evaluating on {len(test_paths)} test images...")
+         img_true, img_pred_f1 = [], []
+         img_pred_auroc = []
++        img_paths_saved = []
+         px_true_all = []
+         px_pred_all_auroc = []
+         px_pred_all_normalized = []
+@@ -937,6 +961,8 @@
+         for i in range(0, len(test_paths), args.batch_size):
+             path_batch = test_paths[i : i + args.batch_size]
+             pil_imgs = [Image.open(p).convert("RGB") for p in path_batch]
++            if args.test_rot90:
++                pil_imgs = [im.transpose({1: Image.Transpose.ROTATE_90, 2: Image.Transpose.ROTATE_180, 3: Image.Transpose.ROTATE_270}[args.test_rot90]) for im in pil_imgs]
+             is_anomaly_batch = [
+                 "good" not in str(p) and "Normal" not in str(p) for p in path_batch
+             ]
+@@ -1139,6 +1165,7 @@
+ 
+                 img_true.append(1 if is_anomaly else 0)
+                 img_pred_auroc.append(float(img_score))
++                img_paths_saved.append(str(path))
+                 if thr_img is not None:
+                     img_pred_f1.append(1 if img_score >= thr_img else 0)
+ 
+@@ -1149,6 +1176,8 @@
+                     gt_mask = np.zeros((H, W), dtype=np.uint8)
+                 else:
+                     gt_mask_pil = Image.open(gt_path_str).convert("L")
++                    if args.test_rot90:
++                        gt_mask_pil = gt_mask_pil.transpose({1: Image.Transpose.ROTATE_90, 2: Image.Transpose.ROTATE_180, 3: Image.Transpose.ROTATE_270}[args.test_rot90])
+                     if args.docrop:
+                         resize_res = int(args.image_res / 0.875)
+                         gt_mask_pil = TF.resize(
+@@ -1285,6 +1314,9 @@
+                 )
+             else:
+                 logging.info(f"Avg. time per batch: {np.mean(times_arr):.6f} s")
++        os.makedirs(args.outdir, exist_ok=True)
++        pd.DataFrame({"path": img_paths_saved, "label": img_true, "score": img_pred_auroc}).to_csv(
++            os.path.join(args.outdir, f"scores_{category}.csv"), index=False)
+         img_auroc = (
+             roc_auc_score(img_true, img_pred_auroc)
+             if len(np.unique(img_true)) > 1
+--- upstream/src/subspacead/config.py	2026-12-18 19:19:31.562350856 +0100
++++ src/subspacead/config.py	2026-12-15 21:24:10.011834316 +0100
+@@ -141,6 +141,18 @@
+         help="Explained variance to retain for PCA. Used if --pca_dim is None.",
+     )
+     pca_group.add_argument(
++        "--pca_dim_map", type=str, default=None,
++        help="JSON file {category: [k_seed0, k_seed1, ...]}; sets --pca_dim per category and seed.",
++    )
++    pca_group.add_argument(
++        "--test_rot90", type=int, default=0, choices=[0, 1, 2, 3],
++        help="Rotate test images and masks by 90*k degrees (exact, no interpolation).",
++    )
++    pca_group.add_argument(
++        "--eval_categories", type=str, nargs="+", default=None,
++        help="Run all categories for RNG sync but evaluate only these.",
++    )
++    pca_group.add_argument(
+         "--whiten", action="store_true", help="Apply whitening in PCA."
+     )
+     pca_group.add_argument(
+@@ -165,7 +177,7 @@
+         "--score_method",
+         type=str,
+         default="reconstruction",
+-        choices=["reconstruction", "mahalanobis", "cosine", "euclidean"],
++        choices=["reconstruction", "mahalanobis", "cosine", "euclidean", "ppca", "nn"],
+         help="Anomaly scoring method.",
+     )
+     score_group.add_argument(
+--- upstream/src/subspacead/core/pca.py	2026-12-18 19:19:31.598468974 +0100
++++ src/subspacead/core/pca.py	2026-12-13 13:00:15.709901223 +0100
+@@ -139,6 +139,7 @@
+             "k": self.k,
+             "whiten": self.whiten,
+             "eps": self.eps,
++            "sigma2": max(float(self.explained_variance_.clamp(min=0)[self.k:].mean()) if self.k < self.explained_variance_.numel() else 0.0, self.eps),
+             "cov_Z_inv": np.diag(
+                 1.0 / (self.eigvals_.cpu().numpy().astype(np.float64) + self.eps)
+             ),
+--- upstream/src/subspacead/post_process/scoring.py	2026-12-18 19:19:31.645320812 +0100
++++ src/subspacead/post_process/scoring.py	2026-12-15 21:24:09.927833784 +0100
+@@ -98,6 +98,11 @@
+         X_recon = pca_reconstruct(X, pca, drop_k=drop_k)
+         return np.sum((X - X_recon) ** 2, axis=1)
+ 
++    elif method == "ppca":
++        q = np.sum((X - pca_reconstruct(X, pca)) ** 2, axis=1)
++        Z = (X - np.asarray(pca["mu"], dtype=X.dtype)) @ np.asarray(pca["components"][:, : pca["k"]], dtype=X.dtype)
++        t2 = np.sum(Z**2 / (np.asarray(pca["eigvals"], dtype=X.dtype) + pca["eps"]), axis=1)
++        return t2 + q / pca["sigma2"]
+     elif method == "mahalanobis":
+         mu = np.asarray(pca["mu"], dtype=X.dtype)
+         C = np.asarray(pca["components"][:, : pca["k"]], dtype=X.dtype)
+@@ -134,11 +139,21 @@
+         raise ValueError(f"Unknown scoring method '{method}'.")
+ 
+ 
++def _nn_scores(X: np.ndarray, bank) -> np.ndarray:
++    """Experiment B: 1 - max cosine similarity to the L2-normalised memory bank (torch, on the bank's device)."""
++    import torch
++    Xt = torch.nn.functional.normalize(torch.as_tensor(np.ascontiguousarray(X), dtype=torch.float32, device=bank.device), dim=1)
++    out = torch.cat([(Xt[i : i + 512] @ bank.T).max(1).values for i in range(0, Xt.shape[0], 512)])
++    return (1.0 - out).cpu().numpy()
++
++
+ def calculate_anomaly_scores(X: np.ndarray, pca: dict, method: str, drop_k: int = 0):
+     """
+     Calculates anomaly scores using PCA or KernelPCA.
+     Acts as a router to the appropriate scoring function.
+     """
++    if method == "nn":
++        return _nn_scores(X, pca["nn_bank"])
+     if "kpca" in pca:
+         if method != "reconstruction":
+             logging.warning(
